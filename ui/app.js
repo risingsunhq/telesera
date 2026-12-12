@@ -6,8 +6,8 @@
   var token = new URLSearchParams(location.hash.slice(1)).get('token');
   if (token) { sessionStorage.setItem('telesera-token', token); history.replaceState(null, '', location.pathname + location.search); }
   token = token || sessionStorage.getItem('telesera-token') || '';
-  var state = { chats: [], chat: null, archived: false, messages: [], hasMore: false, authStep: 'phone', loading: false, videoKey: '', returnFocus: null, miniOrigin: '', miniBack: false, lastActivity: Date.now(), lastProgress: 0, lastTime: 0 };
-  var toastTimer, chatRequest = 0, lastChatsPayload = null;
+  var state = { chats: [], chat: null, archived: false, messages: new Map(), signatures: new Map(), latest: null, messageTag: null, hasMore: false, authStep: 'phone', loading: false, videoKey: '', returnFocus: null, miniOrigin: '', miniBack: false, lastActivity: Date.now(), lastProgress: 0, lastTime: 0 };
+  var toastTimer, chatRequest = 0, chatTag = null;
   var miniTheme = { bg_color: '#172238', text_color: '#e7edf8', hint_color: '#a0aec5', link_color: '#aac8ff', button_color: '#6389db', button_text_color: '#ffffff', secondary_bg_color: '#1b2941' };
   function normalize(value) { return String(value || '').normalize('NFKC'); }
   function el(tag, className, text) { var node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
@@ -25,18 +25,20 @@
     if (status === 401 || /AUTH_KEY_UNREGISTERED|SESSION_REVOKED/i.test(raw)) return t('Sign in again to continue.');
     return t('The operation failed. Please try again.');
   }
-  async function api(path, data) {
+  async function api(path, data, tag) {
     var controller = new AbortController();
     var options = { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: controller.signal };
+    if (tag) options.headers['If-None-Match'] = tag;
     if (data !== undefined) { options.method = 'POST'; options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(data); }
     var timeout = setTimeout(function () { controller.abort(); }, 25000);
     var response;
     try {
       response = await fetch('/api' + path, options);
+      if (tag && response.status === 304) return null;
       var body;
       try { body = await response.json(); } catch (error) { if (controller.signal.aborted) throw error; throw new Error(t("The service is not ready yet. Try again in a moment.")); }
       if (!response.ok) throw new Error(apiError(body.error, response.status));
-      return body;
+      return tag === undefined ? body : { body: body, tag: response.headers.get('ETag') };
     } catch (error) {
       if (controller.signal.aborted) throw new Error(t("The response is taking too long. Check your connection and try again."));
       if (!response) throw new Error(t("The connection was interrupted. Try again in a moment."));
@@ -71,7 +73,13 @@
     if (chat.photo) { node.dataset.photo = resource(chatPath(chat) + '/photo'); loadAvatar(node); }
     return node;
   }
-  function time(date) { return new Date(date).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }); }
+  var clockFormat = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
+  var dayFormat = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'long' });
+  function formatDate(formatter, value) {
+    var date = new Date(value);
+    return Number.isNaN(date.getTime()) ? date.toString() : formatter.format(date);
+  }
+  function time(date) { return formatDate(clockFormat, date); }
   function duration(seconds) { var value = Math.max(0, Math.floor(Number(seconds) || 0)); return (value >= 3600 ? Math.floor(value / 3600) + ':' : '') + (value >= 3600 ? String(Math.floor(value % 3600 / 60)).padStart(2, '0') : Math.floor(value / 60)) + ':' + String(value % 60).padStart(2, '0'); }
   function rememberFocus(container) { var active = document.activeElement; return active && container.contains(active) ? active.dataset.focusKey : null; }
   function restoreFocus(container, key) { if (!key) return; var nodes = container.querySelectorAll('[data-focus-key]'); for (var i = 0; i < nodes.length; i++) if (nodes[i].dataset.focusKey === key) { nodes[i].focus({ preventScroll: true }); break; } }
@@ -117,10 +125,10 @@
     if (!chats.length) container.appendChild(el('p', 'list-empty', query ? t("No chats found.") : state.archived ? t("No archived chats.") : t("Your chats will appear here.")));
     container.scrollTop = scroll; restoreFocus(container, focus);
   }
-  async function loadChats() { try { var result = await api('/chats'), payload = JSON.stringify(result.chats); if (payload !== lastChatsPayload) { state.chats = result.chats; lastChatsPayload = payload; renderChats(); } retryAvatars(); } catch (error) { if (!state.chats.length) { lastChatsPayload = null; $('chat-list').textContent = ''; $('chat-list').appendChild(el('p', 'list-empty', error.message)); var retry = el('button', 'pill load-older', t("Retry")); retry.onclick = loadChats; $('chat-list').appendChild(retry); } else toast(error.message); } }
+  async function loadChats() { try { var result = await api('/chats', undefined, chatTag); if (result) { state.chats = result.body.chats; renderChats(); chatTag = result.tag; } retryAvatars(); } catch (error) { if (!state.chats.length) { chatTag = null; $('chat-list').textContent = ''; $('chat-list').appendChild(el('p', 'list-empty', error.message)); var retry = el('button', 'pill load-older', t("Retry")); retry.onclick = loadChats; $('chat-list').appendChild(retry); } else toast(error.message); } }
   function selectArchive(archived) { state.archived = archived; $('inbox-tab').classList.toggle('selected', !archived); $('archive-tab').classList.toggle('selected', archived); $('inbox-tab').setAttribute('aria-pressed', String(!archived)); $('archive-tab').setAttribute('aria-pressed', String(archived)); renderChats(); }
   async function openChat(chat) {
-    closeStickers(false); state.chat = chat; state.messages = []; state.hasMore = false; chatRequest++; state.loading = false;
+    closeStickers(false); state.chat = chat; state.messages.clear(); state.signatures.clear(); state.latest = null; state.messageTag = null; state.hasMore = false; chatRequest++; state.loading = false;
     $('app').classList.add('chat-open'); show($('welcome'), false); show($('conversation-head'), true); show($('message-list'), true); show($('composer'), true); show($('chat-error'), false); $('message-list').textContent = ''; $('message-list').appendChild(el('p', 'list-empty', t("Loading…"))); $('chat-title').textContent = normalize(chat.title); $('chat-kind').textContent = { bot: t("Bot"), user: t("Conversation"), group: t("Group"), channel: t("Channel"), saved: t("Saved Messages") }[chat.kind] || t("Conversation"); $('chat-avatar').textContent = ''; $('chat-avatar').appendChild(avatar(chat)); show($('bot-app'), chat.kind === 'bot' && Boolean(chat.username)); $('message-input').value = ''; renderChats(); await loadMessages(false, true);
     if (state.chat && state.chat.id === chat.id) {
       var messages = $('message-list').querySelectorAll('.message'), last = messages[messages.length - 1];
@@ -150,25 +158,88 @@
     actions.forEach(function (node, index) { if (!node.dataset.focusKey) node.dataset.focusKey = 'action-' + message.id + '-' + index; });
     if (!actions.length) { article.tabIndex = 0; article.dataset.focusKey = 'message-' + message.id; } return article;
   }
-  function renderMessages(forceBottom) {
-    var container = $('message-list'), focus = rememberFocus(container), oldHeight = container.scrollHeight, oldTop = container.scrollTop, nearBottom = oldHeight - oldTop - container.clientHeight < 90;
-    var previousNodes = {}; Array.prototype.forEach.call(container.querySelectorAll('article[data-message-id]'), function (node) { previousNodes[node.dataset.messageId] = node; });
-    var fragment = document.createDocumentFragment(); if (state.hasMore) { var older = el('button', 'pill load-older', t("Earlier messages")); older.dataset.focusKey = 'older'; older.onclick = function () { loadMessages(true); }; fragment.appendChild(older); }
-    var lastDay = ''; state.messages.forEach(function (message) { var day = new Date(message.date).toLocaleDateString(locale, { day: 'numeric', month: 'long' }); if (day !== lastDay) { fragment.appendChild(el('div', 'day-label', day)); lastDay = day; } var signature = JSON.stringify(message), previous = previousNodes[message.id]; var node = previous && previous.dataset.signature === signature ? previous : messageNode(message, state.chat); node.dataset.signature = signature; fragment.appendChild(node); });
-    if (!state.messages.length) fragment.appendChild(el('p', 'list-empty', t("No messages yet.")));
-    container.textContent = ''; container.appendChild(fragment);
-    if (forceBottom || nearBottom) container.scrollTop = container.scrollHeight; else container.scrollTop = oldTop;
+  function renderMessages(result, older, forceBottom) {
+    var container = $('message-list'), oldHeight = container.scrollHeight, oldTop = container.scrollTop;
+    var nearBottom = oldHeight - oldTop - container.clientHeight < 90;
+    var first = older && container.querySelector('article');
+    var prepend = first && result.messages.every(function (message) {
+      return message.id < Number(first.dataset.messageId);
+    });
+    var rebuild = !state.latest || (older && !prepend), additions = [], edits = [];
+    // Only the latest page is polled. Keep no serialized history.
+    var signatures = new Map();
+    result.messages.forEach(function (message) {
+      var previous = state.messages.get(message.id);
+      if (older) state.signatures.delete(message.id);
+      else {
+        var signature = JSON.stringify(message);
+        signatures.set(message.id, signature);
+        if (state.signatures.get(message.id) === signature) return;
+      }
+      var entry = {
+        id: message.id, node: messageNode(message, state.chat),
+        day: formatDate(dayFormat, message.date)
+      };
+      if (previous && previous.day === entry.day) {
+        edits.push({ previous: previous.node, node: entry.node });
+        if (previous === state.latest) state.latest = entry;
+      } else {
+        if (!prepend && state.latest && message.id <= state.latest.id) rebuild = true;
+        additions.push(entry);
+      }
+      state.messages.set(message.id, entry);
+    });
+    if (!older) state.signatures = signatures;
+    if (older || state.messages.size <= result.messages.length) {
+      if (!prepend && state.hasMore !== result.has_more) rebuild = true;
+      state.hasMore = result.has_more;
+    }
+    // Overlapping pages, day changes and gaps need a full ordering pass.
+    var focus = (rebuild || edits.length) && rememberFocus(container);
+    if (!rebuild) edits.forEach(function (edit) { edit.previous.replaceWith(edit.node); });
+    var entries = rebuild ? Array.from(state.messages.values()) : additions;
+    var fragment = document.createDocumentFragment();
+    if (rebuild && state.hasMore) {
+      var earlier = el('button', 'pill load-older', t("Earlier messages"));
+      earlier.dataset.focusKey = 'older';
+      earlier.onclick = function () { loadMessages(true); };
+      fragment.appendChild(earlier);
+    }
+    var lastDay = rebuild || prepend ? '' : state.latest.day;
+    entries.sort(function (a, b) { return a.id - b.id; }).forEach(function (entry) {
+      if (entry.day !== lastDay) { fragment.appendChild(el('div', 'day-label', entry.day)); lastDay = entry.day; }
+      fragment.appendChild(entry.node);
+      if (!prepend) state.latest = entry;
+    });
+    if (!state.messages.size) fragment.appendChild(el('p', 'list-empty', t("No messages yet.")));
+    if (prepend) {
+      var button = container.querySelector('.load-older'), firstDay = button.nextElementSibling;
+      if (firstDay.textContent === lastDay) firstDay.remove();
+      button.after(fragment);
+      if (!state.hasMore) button.remove();
+    } else {
+      if (rebuild) container.textContent = '';
+      container.appendChild(fragment);
+    }
+    if (older) container.scrollTop = oldTop + container.scrollHeight - oldHeight;
+    else if (forceBottom || nearBottom) container.scrollTop = container.scrollHeight;
+    else container.scrollTop = oldTop;
     restoreFocus(container, focus);
   }
   async function loadMessages(older, forceBottom) {
-    if (!state.chat || state.loading) return; state.loading = true; var chat = state.chat, request = chatRequest, before = older && state.messages.length ? state.messages[0].id : null;
+    if (!state.chat || state.loading) return;
+    state.loading = true;
+    var request = chatRequest, list = $('message-list');
+    var before = older && list.querySelector('article[data-message-id]');
     try {
-      var result = await api(chatPath(chat) + '/messages' + (before ? '?before=' + before : '')); if (request !== chatRequest) return;
-      var oldHeight = $('message-list').scrollHeight, oldTop = $('message-list').scrollTop, merged = {};
-      state.messages.forEach(function (message) { merged[message.id] = message; }); result.messages.forEach(function (message) { merged[message.id] = message; });
-      state.messages = Object.keys(merged).map(function (key) { return merged[key]; }).sort(function (a, b) { return a.id - b.id; });
-      if (older || !before && state.messages.length <= result.messages.length) state.hasMore = result.has_more;
-      renderMessages(forceBottom); if (older) $('message-list').scrollTop = oldTop + $('message-list').scrollHeight - oldHeight; show($('chat-error'), false);
+      var path = chatPath(state.chat) + '/messages' + (before ? '?before=' + before.dataset.messageId : '');
+      var result = await api(path, undefined, older ? null : state.messageTag);
+      if (request !== chatRequest) return;
+      if (result) {
+        renderMessages(result.body, older, forceBottom);
+        if (!older) state.messageTag = result.tag;
+      } else if (forceBottom) list.scrollTop = list.scrollHeight;
+      if (!$('chat-error').hidden) show($('chat-error'), false);
     } catch (error) { if (request === chatRequest) { $('chat-error').querySelector('span').textContent = error.message; show($('chat-error'), true); } }
     finally { if (request === chatRequest) state.loading = false; }
   }

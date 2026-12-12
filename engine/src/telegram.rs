@@ -1,9 +1,41 @@
 use crate::*;
 use axum::extract::{Path, Query};
+use axum::http::HeaderMap;
 use grammers_client::{media::Media, message::Message};
 use grammers_session::types::PeerRef;
+use sha2::{Digest, Sha256};
 
-pub async fn chats(State(app): State<Shared>) -> ApiResult<Json<Value>> {
+// Validate the full representation, including edits and pagination, without
+// keeping a second copy of private messages or skipping Telegram updates.
+fn poll_response(headers: &HeaderMap, value: impl serde::Serialize) -> ApiResult<Response> {
+    let bytes = serde_json::to_vec(&value)?;
+    let tag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v == tag.as_str());
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    };
+    response.headers_mut().insert(header::ETAG, tag.parse()?);
+    Ok(response)
+}
+
+pub async fn chats(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
+    #[derive(serde::Serialize)]
+    struct Chats {
+        chats: Vec<Value>,
+    }
+    poll_response(
+        &headers,
+        Chats {
+            chats: refresh_chats(&app).await?,
+        },
+    )
+}
+
+async fn refresh_chats(app: &Shared) -> ApiResult<Vec<Value>> {
     let mut iter = app.client.iter_dialogs();
     let mut result = Vec::new();
     let mut peers = HashMap::new();
@@ -27,7 +59,7 @@ pub async fn chats(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     }
     // Keep explicitly resolved peers usable after a dialog-list refresh.
     app.peers.write().await.extend(peers);
-    Ok(Json(json!({"chats":result})))
+    Ok(result)
 }
 async fn chat_json(
     p: &Peer,
@@ -84,7 +116,7 @@ pub async fn peer(app: &Shared, id: &str) -> ApiResult<Peer> {
     if let Some(p) = app.peers.read().await.get(id).cloned() {
         return Ok(p);
     }
-    let _ = chats(State(app.clone())).await?;
+    refresh_chats(app).await?;
     app.peers
         .read()
         .await
@@ -121,7 +153,8 @@ pub async fn messages(
     State(app): State<Shared>,
     Path(id): Path<String>,
     Query(page): Query<Page>,
-) -> ApiResult<Json<Value>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let p = peer_ref(&app, &id).await?;
     let mut iter = app.client.iter_messages(p).limit(51);
     if let Some(before) = page.before {
@@ -131,12 +164,17 @@ pub async fn messages(
         iter = iter.offset_id(before);
     }
     let mut messages = Vec::new();
-    while let Some(m) = iter.next().await? {
+    while messages.len() < 50 {
+        let Some(m) = iter.next().await? else { break };
         messages.push(message_json(&m, &id));
     }
-    let has_more = messages.len() > 50;
-    messages.truncate(50);
-    Ok(Json(json!({"messages":messages,"has_more":has_more})))
+    let has_more = messages.len() == 50 && iter.next().await?.is_some();
+    #[derive(serde::Serialize)]
+    struct Messages {
+        has_more: bool,
+        messages: Vec<Value>,
+    }
+    poll_response(&headers, Messages { has_more, messages })
 }
 fn message_json(m: &Message, id: &str) -> Value {
     let mut v = json!({"id":m.id(),"chat_id":id,"date":m.date().to_string(),"text":m.text(),"outgoing":m.outgoing()});
@@ -440,4 +478,38 @@ pub async fn miniapp(
             .await?
     };
     Ok(Json(json!({"url":webview_url(result)?})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn poll_validates_the_entire_page() {
+        let page = json!({"messages":[{"id":1,"text":"first"}],"has_more":false});
+        let mut headers = HeaderMap::new();
+        let first = poll_response(&headers, &page).unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        headers.insert(header::IF_NONE_MATCH, first.headers()[header::ETAG].clone());
+        let body = axum::body::to_bytes(first.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), page);
+        let same = poll_response(&headers, &page).unwrap();
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(same.headers()[header::ETAG], headers[header::IF_NONE_MATCH]);
+        assert!(
+            axum::body::to_bytes(same.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for changed in [
+            json!({"messages":[{"id":1,"text":"edited"}],"has_more":false}),
+            json!({"messages":[{"id":1,"text":"first"}],"has_more":true}),
+        ] {
+            assert_eq!(
+                poll_response(&headers, changed).unwrap().status(),
+                StatusCode::OK
+            );
+        }
+    }
 }
