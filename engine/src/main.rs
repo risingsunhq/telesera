@@ -62,6 +62,7 @@ struct App {
     stickers: Mutex<stickers::Catalog>,
 }
 type Shared = Arc<App>;
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 type ApiResult<T> = Result<T, ApiError>;
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
